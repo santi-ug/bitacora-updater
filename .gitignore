@@ -1,0 +1,7 @@
+jira_token.txt
+sheets_credentials.json
+weekly_worklogs.json
+bitacora.log
+__pycache__/
+*.pyc
+.DS_Store
