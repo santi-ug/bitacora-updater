@@ -10,6 +10,8 @@ hours directly into your Google Sheets Bitácora.
 Usage:
     python3 jira_bitacora.py                      # auto-fill incomplete weeks
     python3 jira_bitacora.py --week 2026-05-04    # any date within the target week
+    python3 jira_bitacora.py --add-rows 10
+    python3 jira_bitacora.py --ensure-through 2026-07-17
 
 First-time setup:
     pip3 install requests google-auth google-api-python-client
@@ -56,6 +58,9 @@ MONTHS_ES = {
 MONTHS_ES_TO_NUM = {name: num for num, name in MONTHS_ES.items()}
 DAY_HEADERS = {0:"LUNES", 1:"MARTES", 2:"MIERCOLES", 3:"JUEVES", 4:"VIERNES"}
 EXPECTED_DAY_HOURS = 8.5
+FIRST_WEEK_COL = 2  # Column C, zero-indexed.
+WEEK_BLOCK_WIDTH = 6
+TOTAL_PRACTICA = "TOTAL PRACTICA"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -294,6 +299,12 @@ def get_tab_name(svc) -> str:
             return s["properties"]["title"]
     raise ValueError(f"No sheet tab with gid={SHEET_GID}")
 
+def get_sheet_props(svc) -> dict:
+    for s in svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()["sheets"]:
+        if s["properties"]["sheetId"] == SHEET_GID:
+            return s["properties"]
+    raise ValueError(f"No sheet tab with gid={SHEET_GID}")
+
 def read_all(svc, tab: str) -> list:
     return svc.spreadsheets().values().get(
         spreadsheetId=SPREADSHEET_ID,
@@ -329,6 +340,23 @@ def find_total_row(av: list, ast: int) -> int:
             return i
     return len(av)
 
+def find_total_practice_col(av: list, whr: int) -> int:
+    for i, c in enumerate(av[whr]):
+        if normalize(c) == TOTAL_PRACTICA:
+            return i
+    raise RuntimeError("Could not find TOTAL PRACTICA column in the week header row.")
+
+def week_columns(av: list, whr: int, total_practice_col: int) -> dict[date, int]:
+    found = {}
+    for col in range(FIRST_WEEK_COL, total_practice_col):
+        monday = parse_week_header(av[whr][col] if col < len(av[whr]) else "")
+        if monday:
+            found[monday] = col
+    return found
+
+def week_starts_in_order(av: list, whr: int, total_practice_col: int) -> list[tuple[date, int]]:
+    return sorted(week_columns(av, whr, total_practice_col).items())
+
 def find_week_col(week_row: list, monday: date):
     target = normalize(build_week_header(monday))
     for i, c in enumerate(week_row):
@@ -361,9 +389,10 @@ def find_activity_row(av: list, ast: int, key: str,
         if not str(b).strip() and i not in used_rows:
             used_rows.add(i)
             return i, True
-    # 3. Table section full — land right before TOTAL
-    used_rows.add(total_row)
-    return total_row, True
+    raise RuntimeError(
+        f"No blank activity rows available for {key}. "
+        "Run again with --add-rows N or let auto-expansion create rows first."
+    )
 
 def cell_value(av: list, row: int, col: int) -> float:
     try:
@@ -407,6 +436,301 @@ def discover_incomplete_weeks(av: list, whr: int, dhr: int, total_row: int) -> l
             weeks.append(monday)
 
     return sorted(weeks)
+
+def missing_weeks_through(av: list, whr: int, through_monday: date) -> list[date]:
+    total_practice_col = find_total_practice_col(av, whr)
+    existing = week_columns(av, whr, total_practice_col)
+    if not existing:
+        return []
+
+    last_existing = max(existing)
+    missing = []
+    cursor = last_existing + timedelta(days=7)
+    while cursor <= through_monday:
+        missing.append(cursor)
+        cursor += timedelta(days=7)
+    return missing
+
+def a1_range(tab: str, start_col: int, start_row: int, end_col: int, end_row: int) -> str:
+    """Build A1 range from zero-indexed inclusive coordinates."""
+    return (
+        f"'{tab}'!{col_letter(start_col)}{start_row + 1}:"
+        f"{col_letter(end_col)}{end_row + 1}"
+    )
+
+def values_update(svc, data: list[dict]) -> int:
+    if not data:
+        return 0
+    res = svc.spreadsheets().values().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID,
+        body={"valueInputOption": "USER_ENTERED", "data": data},
+    ).execute()
+    return res.get("totalUpdatedCells", 0)
+
+def batch_clear(svc, ranges: list[str]) -> None:
+    if not ranges:
+        return
+    svc.spreadsheets().values().batchClear(
+        spreadsheetId=SPREADSHEET_ID,
+        body={"ranges": ranges},
+    ).execute()
+
+def batch_update(svc, requests_body: list[dict]) -> None:
+    if not requests_body:
+        return
+    svc.spreadsheets().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID,
+        body={"requests": requests_body},
+    ).execute()
+
+def rewrite_all_formulas(svc, tab: str) -> None:
+    av = read_all(svc, tab)
+    whr, dhr, ast = find_structure(av)
+    total_row = find_total_row(av, ast)
+    total_practice_col = find_total_practice_col(av, whr)
+    weeks = week_starts_in_order(av, whr, total_practice_col)
+
+    if not weeks:
+        return
+
+    first_col = FIRST_WEEK_COL
+    last_week_total_col = weeks[-1][1] + 5
+    formula_updates = []
+
+    # Activity row weekly totals and final practice totals.
+    for row in range(ast, total_row):
+        row_num = row + 1
+        for _, start_col in weeks:
+            total_col = start_col + 5
+            formula_updates.append({
+                "range": f"'{tab}'!{col_letter(total_col)}{row_num}",
+                "values": [[
+                    f"=SUM({col_letter(start_col)}{row_num}:"
+                    f"{col_letter(start_col + 4)}{row_num})"
+                ]],
+            })
+
+        formula_updates.append({
+            "range": f"'{tab}'!{col_letter(total_practice_col)}{row_num}",
+            "values": [[
+                "=ARRAY_CONSTRAIN(ARRAYFORMULA(SUMPRODUCT("
+                f"(${col_letter(first_col)}${dhr + 1}:"
+                f"${col_letter(last_week_total_col)}${dhr + 1}=\"TOTAL\")*"
+                f"{col_letter(first_col)}{row_num}:"
+                f"{col_letter(last_week_total_col)}{row_num})); 1; 1)"
+            ]],
+        })
+
+    # Bottom TOTAL row formulas for every week/day/weekly-total column.
+    total_row_num = total_row + 1
+    first_activity_row_num = ast + 1
+    last_activity_row_num = total_row
+    for col in range(first_col, last_week_total_col + 1):
+        formula_updates.append({
+            "range": f"'{tab}'!{col_letter(col)}{total_row_num}",
+            "values": [[
+                f"=SUM({col_letter(col)}{first_activity_row_num}:"
+                f"{col_letter(col)}{last_activity_row_num})"
+            ]],
+        })
+
+    formula_updates.append({
+        "range": f"'{tab}'!{col_letter(total_practice_col)}{total_row_num}",
+        "values": [[
+            f"=SUM({col_letter(total_practice_col)}{first_activity_row_num}:"
+            f"{col_letter(total_practice_col)}{last_activity_row_num})"
+        ]],
+    })
+
+    updated = values_update(svc, formula_updates)
+    print(f"    Formula refresh: {updated} cell(s)")
+
+def clear_day_inputs_for_rows(svc, tab: str, start_row: int, row_count: int) -> None:
+    if row_count <= 0:
+        return
+    av = read_all(svc, tab)
+    whr, _, _ = find_structure(av)
+    total_practice_col = find_total_practice_col(av, whr)
+    weeks = week_starts_in_order(av, whr, total_practice_col)
+
+    end_row = start_row + row_count - 1
+    ranges = [a1_range(tab, 1, start_row, 1, end_row)]
+    for _, start_col in weeks:
+        ranges.append(a1_range(tab, start_col, start_row, start_col + 4, end_row))
+    batch_clear(svc, ranges)
+
+def clear_day_inputs_for_week(svc, tab: str, week_start_col: int) -> None:
+    av = read_all(svc, tab)
+    _, _, ast = find_structure(av)
+    total_row = find_total_row(av, ast)
+    batch_clear(svc, [a1_range(tab, week_start_col, ast, week_start_col + 4, total_row - 1)])
+
+def blank_activity_rows(av: list, ast: int, total_row: int) -> list[int]:
+    rows = []
+    for row in range(ast, total_row):
+        label = av[row][1] if row < len(av) and len(av[row]) > 1 else ""
+        if not str(label).strip():
+            rows.append(row)
+    return rows
+
+def existing_activity_keys(av: list, ast: int, total_row: int) -> set[str]:
+    keys = set()
+    for row in range(ast, total_row):
+        label = av[row][1] if row < len(av) and len(av[row]) > 1 else ""
+        match = re.match(r"^\s*([A-Z]+-\d+):", str(label))
+        if match:
+            keys.add(match.group(1))
+    return keys
+
+def ensure_activity_rows(svc, tab: str, worklogs: list[dict], manual_rows: int) -> bool:
+    av = read_all(svc, tab)
+    whr, _, ast = find_structure(av)
+    total_row = find_total_row(av, ast)
+    total_practice_col = find_total_practice_col(av, whr)
+    blanks = blank_activity_rows(av, ast, total_row)
+    existing_keys = existing_activity_keys(av, ast, total_row)
+    incoming_keys = {wl["issue_key"] for wl in worklogs}
+    needed_new_keys = len(incoming_keys - existing_keys)
+
+    rows_to_insert = max(0, manual_rows)
+    remaining_after_manual = needed_new_keys - (len(blanks) + rows_to_insert)
+    if remaining_after_manual > 0:
+        rows_to_insert += remaining_after_manual + 5
+
+    if rows_to_insert <= 0:
+        print(f"    Activity rows available: {len(blanks)} blank row(s)")
+        return False
+
+    template_row = blanks[-1] if blanks else max(ast, total_row - 1)
+    print(
+        f"➕  Adding {rows_to_insert} activity row(s) before TOTAL "
+        f"(template row {template_row + 1})"
+    )
+
+    props = get_sheet_props(svc)
+    row_count = props["gridProperties"]["rowCount"]
+    col_count = max(props["gridProperties"]["columnCount"], total_practice_col + 1)
+
+    requests_body = [{
+        "insertDimension": {
+            "range": {
+                "sheetId": SHEET_GID,
+                "dimension": "ROWS",
+                "startIndex": total_row,
+                "endIndex": total_row + rows_to_insert,
+            },
+            "inheritFromBefore": True,
+        }
+    }]
+
+    for offset in range(rows_to_insert):
+        dest_row = total_row + offset
+        requests_body.append({
+            "copyPaste": {
+                "source": {
+                    "sheetId": SHEET_GID,
+                    "startRowIndex": template_row,
+                    "endRowIndex": template_row + 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": col_count,
+                },
+                "destination": {
+                    "sheetId": SHEET_GID,
+                    "startRowIndex": dest_row,
+                    "endRowIndex": dest_row + 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": col_count,
+                },
+                "pasteType": "PASTE_NORMAL",
+                "pasteOrientation": "NORMAL",
+            }
+        })
+
+    batch_update(svc, requests_body)
+    clear_day_inputs_for_rows(svc, tab, total_row, rows_to_insert)
+    rewrite_all_formulas(svc, tab)
+    return True
+
+def ensure_week_columns(svc, tab: str, required_weeks: list[date]) -> bool:
+    if not required_weeks:
+        return False
+
+    changed = False
+    target = max(required_weeks)
+
+    while True:
+        av = read_all(svc, tab)
+        whr, dhr, _ = find_structure(av)
+        total_practice_col = find_total_practice_col(av, whr)
+        existing = week_columns(av, whr, total_practice_col)
+        if not existing:
+            raise RuntimeError("No existing week blocks found to use as a template.")
+
+        last_week = max(existing)
+        if last_week >= target:
+            break
+
+        next_week = last_week + timedelta(days=7)
+        template_start = existing[last_week]
+        insert_start = total_practice_col
+        props = get_sheet_props(svc)
+        row_count = props["gridProperties"]["rowCount"]
+
+        print(
+            f"➕  Adding week columns: {build_week_header(next_week)} "
+            f"before {col_letter(total_practice_col)}"
+        )
+
+        batch_update(svc, [
+            {
+                "insertDimension": {
+                    "range": {
+                        "sheetId": SHEET_GID,
+                        "dimension": "COLUMNS",
+                        "startIndex": insert_start,
+                        "endIndex": insert_start + WEEK_BLOCK_WIDTH,
+                    },
+                    "inheritFromBefore": True,
+                }
+            },
+            {
+                "copyPaste": {
+                    "source": {
+                        "sheetId": SHEET_GID,
+                        "startRowIndex": 0,
+                        "endRowIndex": row_count,
+                        "startColumnIndex": template_start,
+                        "endColumnIndex": template_start + WEEK_BLOCK_WIDTH,
+                    },
+                    "destination": {
+                        "sheetId": SHEET_GID,
+                        "startRowIndex": 0,
+                        "endRowIndex": row_count,
+                        "startColumnIndex": insert_start,
+                        "endColumnIndex": insert_start + WEEK_BLOCK_WIDTH,
+                    },
+                    "pasteType": "PASTE_NORMAL",
+                    "pasteOrientation": "NORMAL",
+                }
+            },
+        ])
+
+        values_update(svc, [
+            {
+                "range": a1_range(tab, insert_start, whr, insert_start + 5, whr),
+                "values": [[build_week_header(next_week), "", "", "", "", ""]],
+            },
+            {
+                "range": a1_range(tab, insert_start, dhr, insert_start + 5, dhr),
+                "values": [["LUNES", "MARTES", "MIERCOLES", "JUEVES", "VIERNES", "TOTAL"]],
+            },
+        ])
+        clear_day_inputs_for_week(svc, tab, insert_start)
+        changed = True
+
+    if changed:
+        rewrite_all_formulas(svc, tab)
+    return changed
 
 
 def write_weekly_debug_file(weeks: list[date], worklogs: list[dict]) -> None:
@@ -508,6 +832,12 @@ def main():
     ap.add_argument(
         "--week", metavar="YYYY-MM-DD",
         help="Any date within one target week. If omitted, auto-fills incomplete sheet weeks.")
+    ap.add_argument(
+        "--add-rows", type=int, default=0, metavar="N",
+        help="Preallocate N blank activity rows before the TOTAL row.")
+    ap.add_argument(
+        "--ensure-through", metavar="YYYY-MM-DD",
+        help="Create week blocks through the week containing this date.")
     args = ap.parse_args()
 
     print("─" * 62)
@@ -516,24 +846,53 @@ def main():
 
     svc = get_sheet_service()
     tab = get_tab_name(svc)
+    weeks_to_ensure = set()
 
     if args.week:
         weeks = [week_monday(date.fromisoformat(args.week))]
-        print(f"Mode: one requested week\n")
+        weeks_to_ensure.update(weeks)
+        print("Mode: one requested week\n")
     else:
         av = read_all(svc, tab)
         whr, dhr, ast = find_structure(av)
         total_row = find_total_row(av, ast)
         weeks = discover_incomplete_weeks(av, whr, dhr, total_row)
+        current_monday = week_monday(date.today())
+        missing_current = missing_weeks_through(av, whr, current_monday)
+        weeks.extend(missing_current)
+        weeks = sorted(set(weeks))
+        weeks_to_ensure.update(weeks)
         print("Mode: auto-fill incomplete weeks")
         if weeks:
             print("Weeks to process:")
             for week in weeks:
                 print(f"  - {build_week_header(week)} ({week})")
             print("")
-        else:
+        elif args.add_rows <= 0 and not args.ensure_through:
             print("No incomplete weeks found in the sheet. Nothing to update.")
             return
+
+    if args.ensure_through:
+        ensure_target = week_monday(date.fromisoformat(args.ensure_through))
+        av = read_all(svc, tab)
+        whr, _, _ = find_structure(av)
+        weeks_to_ensure.update(missing_weeks_through(av, whr, ensure_target))
+        weeks_to_ensure.add(ensure_target)
+        print(f"Ensure columns through: {build_week_header(ensure_target)} ({ensure_target})")
+
+    if args.add_rows > 0:
+        print(f"Manual row preallocation: {args.add_rows} row(s)")
+
+    # ── 1. Ensure sheet structure exists before worklog writes ───────────────
+    if weeks_to_ensure:
+        ensure_week_columns(svc, tab, sorted(weeks_to_ensure))
+    elif args.ensure_through:
+        print("Week columns already cover requested date.")
+
+    if args.add_rows > 0 and not weeks:
+        ensure_activity_rows(svc, tab, [], args.add_rows)
+        print("No worklog weeks selected. Structural update complete.")
+        return
 
     # ── 1. Fetch from Jira ────────────────────────────────────────────────────
     print("🔍  Connecting to Jira…")
@@ -549,10 +908,13 @@ def main():
     write_weekly_debug_file(weeks, worklogs)
 
     if not worklogs:
+        if args.add_rows > 0:
+            ensure_activity_rows(svc, tab, [], args.add_rows)
         print("Nothing to update. Exiting.")
         return
 
-    # ── 2. Update Google Sheet ────────────────────────────────────────────────
+    # ── 2. Ensure row capacity, then update Google Sheet ─────────────────────
+    ensure_activity_rows(svc, tab, worklogs, args.add_rows)
     update_sheet(svc, tab, worklogs)
 
 

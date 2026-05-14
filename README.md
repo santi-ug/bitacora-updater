@@ -44,6 +44,24 @@ Update a specific week:
 ./run_bitacora.sh --week 2026-04-27
 ```
 
+Preallocate blank activity rows before the table's `TOTAL` row:
+
+```bash
+./run_bitacora.sh --add-rows 10
+```
+
+Create week blocks through a future date:
+
+```bash
+./run_bitacora.sh --ensure-through 2026-07-17
+```
+
+Options can be combined:
+
+```bash
+./run_bitacora.sh --week 2026-07-13 --add-rows 10 --ensure-through 2026-07-17
+```
+
 From zsh, the dotfiles command points here:
 
 ```bash
