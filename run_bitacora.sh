@@ -10,6 +10,12 @@
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$DIR/jira_bitacora.py"
 LOG="$DIR/bitacora.log"
+DEFAULT_PYTHON="/Users/santi/.pyenv/versions/3.11.9/bin/python"
+PYTHON="${PYTHON:-$DEFAULT_PYTHON}"
+
+if [ ! -x "$PYTHON" ]; then
+  PYTHON="python3"
+fi
 
 echo "────────────────────────────────────────"
 echo " Bitácora Updater — $(date '+%Y-%m-%d %H:%M')"
@@ -20,7 +26,7 @@ if [ ! -f "$SCRIPT" ]; then
   exit 1
 fi
 
-python3 "$SCRIPT" "$@" 2>&1 | tee -a "$LOG"
+"$PYTHON" "$SCRIPT" "$@" 2>&1 | tee -a "$LOG"
 
 echo ""
 echo "✅  Done. Log saved to bitacora.log"

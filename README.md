@@ -10,6 +10,12 @@ Install dependencies:
 pip3 install -r requirements.txt
 ```
 
+The wrapper prefers `/Users/santi/.pyenv/versions/3.11.9/bin/python` so it works from scheduled jobs that do not load the interactive zsh environment. Override it if needed:
+
+```bash
+PYTHON=/path/to/python ./run_bitacora.sh
+```
+
 Add the Jira API token:
 
 ```bash
