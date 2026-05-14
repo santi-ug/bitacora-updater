@@ -61,6 +61,7 @@ EXPECTED_DAY_HOURS = 8.5
 FIRST_WEEK_COL = 2  # Column C, zero-indexed.
 WEEK_BLOCK_WIDTH = 6
 TOTAL_PRACTICA = "TOTAL PRACTICA"
+WEEK_COL_PIXEL_SIZE = 71
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -483,6 +484,71 @@ def batch_update(svc, requests_body: list[dict]) -> None:
         body={"requests": requests_body},
     ).execute()
 
+def border(style: str = "SOLID", width: int = 1) -> dict:
+    return {"style": style, "width": width}
+
+def normalize_week_layout(svc, tab: str) -> None:
+    """
+    Keep generated week blocks visually aligned with the original table:
+    - every week day/total column uses the CI:CN template width (71px)
+    - every 6-column week block has medium left/right edges
+    - inner week separators remain thin
+    """
+    av = read_all(svc, tab)
+    whr, _, ast = find_structure(av)
+    total_row = find_total_row(av, ast)
+    total_practice_col = find_total_practice_col(av, whr)
+    weeks = week_starts_in_order(av, whr, total_practice_col)
+    if not weeks:
+        return
+
+    requests_body = [{
+        "updateDimensionProperties": {
+            "range": {
+                "sheetId": SHEET_GID,
+                "dimension": "COLUMNS",
+                "startIndex": FIRST_WEEK_COL,
+                "endIndex": total_practice_col,
+            },
+            "properties": {"pixelSize": WEEK_COL_PIXEL_SIZE},
+            "fields": "pixelSize",
+        }
+    }]
+
+    for _, start_col in weeks:
+        requests_body.append({
+            "updateBorders": {
+                "range": {
+                    "sheetId": SHEET_GID,
+                    "startRowIndex": whr,
+                    "endRowIndex": total_row + 1,
+                    "startColumnIndex": start_col,
+                    "endColumnIndex": start_col + WEEK_BLOCK_WIDTH,
+                },
+                "left": border("SOLID_MEDIUM", 2),
+                "right": border("SOLID_MEDIUM", 2),
+                "innerVertical": border("SOLID", 1),
+            }
+        })
+
+    # Keep TOTAL PRACTICA visually framed after week columns are inserted.
+    requests_body.append({
+        "updateBorders": {
+            "range": {
+                "sheetId": SHEET_GID,
+                "startRowIndex": whr,
+                "endRowIndex": total_row + 1,
+                "startColumnIndex": total_practice_col,
+                "endColumnIndex": total_practice_col + 1,
+            },
+            "left": border("SOLID_MEDIUM", 2),
+            "right": border("SOLID_MEDIUM", 2),
+        }
+    })
+
+    batch_update(svc, requests_body)
+    print("    Layout normalization: week widths and borders refreshed")
+
 def rewrite_all_formulas(svc, tab: str) -> None:
     av = read_all(svc, tab)
     whr, dhr, ast = find_structure(av)
@@ -544,6 +610,7 @@ def rewrite_all_formulas(svc, tab: str) -> None:
 
     updated = values_update(svc, formula_updates)
     print(f"    Formula refresh: {updated} cell(s)")
+    normalize_week_layout(svc, tab)
 
 def clear_day_inputs_for_rows(svc, tab: str, start_row: int, row_count: int) -> None:
     if row_count <= 0:
@@ -730,6 +797,8 @@ def ensure_week_columns(svc, tab: str, required_weeks: list[date]) -> bool:
 
     if changed:
         rewrite_all_formulas(svc, tab)
+    else:
+        normalize_week_layout(svc, tab)
     return changed
 
 
